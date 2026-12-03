@@ -93,6 +93,7 @@ Primary scripts:
 |:-----------|:----------------|
 | extract-firmware.sh | Firmware extraction script |
 | build-firmware.sh | Firmware re-building script |
+| firmware-layout.py | Firmware partition layout inference and validation |
 
 Secondary scripts:
 | ddwrt-gui-extract.sh | Extracts Web GUI files from extracted DD-WRT firmware. |
@@ -114,6 +115,28 @@ Usage for both `extract-firmware.sh` and `build-firmware.sh` is straight forward
 ```
 
 By default, output from extract-firmware.sh will be located in the 'fmk' directory, while old-extract.sh will place extracted data into the specified working directory.
+
+### Partition Layout Inference ###
+
+`extract-firmware.sh` now runs `firmware_layout.py` before carving any files. The layout is inferred from declared container offsets and checked against the filesystem signatures and lengths found in the image. Supported checks include TRX offsets/length/CRC, uImage header/payload CRCs and multi-image component tables, TP-Link offsets/lengths, OpenWrt c700 partition tables, and SquashFS/CramFS/JFFS2/YAFFS signatures.
+
+The full result is always saved as `fmk/logs/layout.json`, including every candidate, its partitions, confidence, and per-check validation results. Legacy `fmk/logs/config.log` variables (`FS_OFFSET`, `FS_TYPE`, `FS_COMPRESSION`, `FOOTER_OFFSET`, etc.) keep their existing names and meanings, so the build script contract is unchanged.
+
+The analyzer can also be run by itself:
+
+```sh
+./firmware-layout.py firmware.bin
+./firmware-layout.py --json firmware.bin
+./firmware-layout.py --select 2 firmware.bin
+```
+
+Exit status is `0` for a verified unique layout (or an explicit selection), `2` when multiple plausible layouts exist, `3` when no trustworthy layout can be inferred, and `4` for invalid input or an invalid candidate number. For an ambiguous image, all candidates are printed; nothing is selected automatically. To extract an ambiguous image after reviewing the candidates, select one explicitly:
+
+```sh
+./extract-firmware.sh firmware.bin --candidate 2
+```
+
+`FMK_LAYOUT_CANDIDATE=2` provides the same explicit selection for scripts. The old first-filesystem heuristic is still available only as an explicit opt-in with `--legacy-layout`; it is not used as a silent fallback.
 
 ### Re-Building Firmware ###
 

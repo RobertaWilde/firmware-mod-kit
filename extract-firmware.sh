@@ -1,9 +1,64 @@
 #!/bin/bash
-BINDIR=`dirname $0`
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+BINDIR="$SCRIPT_DIR"
 . "$BINDIR/common.inc"
 
-IMG="${1}"
-DIR="${2}"
+IMG=""
+DIR=""
+LAYOUT_CANDIDATE="${FMK_LAYOUT_CANDIDATE:-}"
+LEGACY_LAYOUT=0
+POSITIONAL=()
+
+usage()
+{
+	printf "Usage: %s <firmware image> [working directory] [--candidate N | --legacy-layout]\n\n" "$0"
+	printf "  --candidate N    explicitly select a layout candidate (1-based)\n"
+	printf "  --legacy-layout  use the old first-filesystem heuristic for unsupported images\n"
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		-h|--help)
+			usage
+			exit 0
+			;;
+		--candidate|--layout-candidate)
+			if [ $# -lt 2 ]; then
+				echo "ERROR: $1 requires a candidate number"
+				exit 1
+			fi
+			LAYOUT_CANDIDATE="$2"
+			shift 2
+			;;
+		--candidate=*|--layout-candidate=*)
+			LAYOUT_CANDIDATE="${1#*=}"
+			shift
+			;;
+		--legacy-layout|--no-layout-check)
+			LEGACY_LAYOUT=1
+			shift
+			;;
+		--)
+			shift
+			while [ $# -gt 0 ]; do
+				POSITIONAL+=("$1")
+				shift
+			done
+			;;
+		-*)
+			echo "ERROR: unknown option: $1"
+			usage
+			exit 1
+			;;
+		*)
+			POSITIONAL+=("$1")
+			shift
+			;;
+	esac
+done
+
+IMG="${POSITIONAL[0]}"
+DIR="${POSITIONAL[1]}"
 
 if [ "${DIR}" = "" ]; then
 	DIR="fmk"
@@ -16,11 +71,8 @@ else
 	SUDO=""
 fi
 
-IMG=$(readlink -f "$IMG")
-DIR=$(readlink -f "$DIR")
-
 # Make sure we're operating out of the FMK directory
-cd $(dirname $(readlink -f $0))
+cd "$SCRIPT_DIR" || exit 1
 
 # Source in/Import shared settings. ${DIR} MUST be defined prior to this!
 . ./shared-ng.inc
@@ -28,10 +80,13 @@ cd $(dirname $(readlink -f $0))
 printf "Firmware Mod Kit (extract) ${VERSION}, (c)2011-2013 Craig Heffner, Jeremy Collake\n\n"
 
 # Check usage
-if [ "${IMG}" = "" ] || [ "${IMG}" = "-h" ]; then
-	printf "Usage: ${0} <firmware image>\n\n"
+if [ "${IMG}" = "" ]; then
+	usage
 	exit 1
 fi
+
+IMG=$(readlink -f "$IMG")
+DIR=$(readlink -f "$DIR")
 
 if [ ! -f "${IMG}" ]; then
 	echo "File does not exist!"
@@ -43,10 +98,45 @@ if [ -e "${DIR}" ]; then
 	exit 1
 fi
 
-Build_Tools
-
 # Get the size, in bytes, of the target firmware image
-FW_SIZE=$(ls -l "${IMG}" | cut -d' ' -f5)
+FW_SIZE=$(stat -c %s "${IMG}" 2>/dev/null || wc -c < "${IMG}")
+
+LAYOUT_JSON_TMP=$(mktemp "${TMPDIR:-/tmp}/fmk-layout-json.XXXXXX") || exit 1
+LAYOUT_ENV_TMP=$(mktemp "${TMPDIR:-/tmp}/fmk-layout-env.XXXXXX") || exit 1
+cleanup_layout_tmp()
+{
+	rm -f "${LAYOUT_JSON_TMP}" "${LAYOUT_ENV_TMP}"
+}
+trap cleanup_layout_tmp EXIT
+
+if [ "${LEGACY_LAYOUT}" = "0" ]; then
+	LAYOUT_TOOL_ARGS=()
+	if [ "${LAYOUT_CANDIDATE}" != "" ]; then
+		LAYOUT_TOOL_ARGS+=(--select "${LAYOUT_CANDIDATE}")
+	fi
+	"${SCRIPT_DIR}/firmware_layout.py" \
+		--json-output "${LAYOUT_JSON_TMP}" \
+		--env-output "${LAYOUT_ENV_TMP}" \
+		"${LAYOUT_TOOL_ARGS[@]}" "${IMG}"
+	LAYOUT_RC=$?
+	if [ "${LAYOUT_RC}" -ne 0 ]; then
+		if [ "${LAYOUT_RC}" = "2" ]; then
+			echo ""
+			echo "Layout is ambiguous. No partition layout was assumed."
+			echo "Choose one of the candidates with --candidate N, or use --legacy-layout explicitly."
+		elif [ "${LAYOUT_RC}" = "4" ]; then
+			echo ""
+			echo "Layout analysis failed (invalid image or candidate number)."
+		else
+			echo ""
+			echo "Unable to infer a trustworthy partition layout."
+			echo "Use --legacy-layout only if you have independently verified the old heuristic."
+		fi
+		exit "${LAYOUT_RC}"
+	fi
+fi
+
+Build_Tools
 
 # Create output directories
 mkdir -p "${DIR}/logs"
@@ -59,130 +149,131 @@ echo "Scanning firmware..."
 #${BINWALK} -f "${BINLOG}" -d -x invalid -y trx -y uimage -y dlob -y squashfs -y cramfs "${IMG}"
 ${BINWALK} -f "${BINLOG}" "${IMG}"
 
-# Set Internal Field Separator (IFS) via two lines to newline only (bashism would be $'\n')
-IFS='
-'
-
 # Header image offset is ALWAYS 0. Header checksums are simply updated by build-ng.sh.
 HEADER_IMAGE_OFFSET=0
 
-# Loop through binwalk log file
-for LINE in IFS='
-'$(sort -n ${BINLOG} | grep -v -e '^DECIMAL' -e '^---')
- do
-	# Get decimal file offset and the first word of the description
-	OFFSET=$(echo ${LINE} | awk '{print $1}')
-	DESCRIPTION=$(echo ${LINE} | awk '{print tolower($3)}')
+if [ "${LEGACY_LAYOUT}" = "0" ]; then
+	cp "${LAYOUT_JSON_TMP}" "${LOGS}/layout.json"
+	. "${LAYOUT_ENV_TMP}"
 
-	# Offset 0 is firmware header
-	if [ "${OFFSET}" = "0" ]; then
-		HEADER_OFFSET=${OFFSET}
-		HEADER_TYPE=${DESCRIPTION}
-		HEADER_SIZE=$(echo ${LINE} | sed -e 's/.*header size: //' | cut -d' ' -f1)
-		HEADER_IMAGE_SIZE=$(echo ${LINE} | sed -e 's/.*image size: //' | cut -d' ' -f1)
+	HEADER_OFFSET="${LAYOUT_CONTAINER_OFFSET}"
+	HEADER_TYPE="${LAYOUT_CONTAINER_TYPE}"
+	HEADER_SIZE="${LAYOUT_CONTAINER_HEADER_SIZE}"
+	FS_OFFSET="${LAYOUT_ROOTFS_OFFSET}"
+	FS_TYPE="${LAYOUT_ROOTFS_TYPE}"
+	FS_COMPRESSION="${LAYOUT_ROOTFS_COMPRESSION}"
+	FS_BLOCKSIZE="${LAYOUT_ROOTFS_BLOCKSIZE}"
+	ENDIANESS="${LAYOUT_ROOTFS_ENDIANESS}"
+	FOOTER_OFFSET="${LAYOUT_FOOTER_OFFSET}"
+	FOOTER_SIZE="${LAYOUT_FOOTER_SIZE}"
 
-	# Check to see if this line is a file system entry
-	elif [ "$(echo ${LINE} | grep -i filesystem)" != "" ]
-	 then
-		FS_OFFSET=${OFFSET}
-		FS_TYPE=${DESCRIPTION}
-
-		# Need to know endianess for re-assembly
-		if [ "$(echo ${LINE} | grep -i 'big endian')" != "" ]; then
-			ENDIANESS="-be"
-		else
-			ENDIANESS="-le"
-		fi
-
-		# Check for compression type of the file system. Default to LZMA
-		if [ "$(echo ${LINE} | grep -i 'gzip')" != "" ];  then
-			FS_COMPRESSION="gzip"
-		elif [ "$(echo ${LINE} | grep -i 'xz')" != "" ];  then
-			FS_COMPRESSION="xz"
-		else
-			FS_COMPRESSION="lzma"
-		fi
-
-		# Check for a block size (used only by squashfs)
-		if [ "$(echo ${LINE} | grep -i 'blocksize')" != "" ]; then
-			set -f
-			IFS=,
-			for fsparam in ${LINE}
-			do
-				if [[ $fsparam = *blocksize* ]]; then
-				  fsparam="${fsparam##*blocksize: }"
-				  FS_BLOCKSIZE="${fsparam%* bytes}"
-				  break
-				fi
-			done
-		fi
-		set +f; unset IFS
+	if { [ "${FS_TYPE}" = "squashfs" ] && { [ -z "${FS_COMPRESSION}" ] || [ "${FS_COMPRESSION}" = "unknown" ]; }; }; then
+		FS_COMPRESSION="lzma"
 	fi
-done
-
-# Header image size is everything from the header image offset (0) up to the file system
-HEADER_IMAGE_SIZE=$((${FS_OFFSET}-${HEADER_IMAGE_OFFSET}))
-
-# Extract the header + image up to the file system
-echo "Extracting ${HEADER_IMAGE_SIZE} bytes of ${HEADER_TYPE} header image at offset ${HEADER_IMAGE_OFFSET}"
-dd if="${IMG}" bs=${HEADER_IMAGE_SIZE} skip=${HEADER_IMAGE_OFFSET} count=1 of="${HEADER_IMAGE}" 2>/dev/null
-
-FOOTER_SIZE=0
-FOOTER_OFFSET=0
-
-# Get Hex + ASCII output of image file, filter for header between preceding repeating lines which show up as * in terminal. Dump into footer.txt
-hexdump -C "$IMG" | tail -11 | sed -n '/^*/,$p' > footer.txt
-# Get first line after *, most likely start of header, get hex address and convert to decimal
-FOOTER_FIRST=$((16#$(head -2 footer.txt | tail -1 | awk '{print $1}')))
-echo "$FOOTER_FIRST"
-
-# Get last address, most likely end of header, get hex address and convert to decimal
-FOOTER_LAST=$((16#$(tail -1 footer.txt)))
-echo "$FOOTER_LAST"
-
-FOOTER_SIZE=$(($FOOTER_LAST - $FOOTER_FIRST))
-echo "$FOOTER_SIZE"
-
-#If a footer was found, dump it out
-if [ "${FOOTER_SIZE}" != "0" ]; then
-	FOOTER_OFFSET=$((${FW_SIZE}-${FOOTER_SIZE}))
-	echo "Extracting ${FOOTER_SIZE} byte footer from offset ${FOOTER_FIRST}"
-	dd if="${IMG}" bs=1 skip=${FOOTER_FIRST} count=${FOOTER_SIZE} of="${FOOTER_IMAGE}" 2>/dev/null
 else
-	FOOTER_OFFSET=${FW_SIZE}
+	echo "WARNING: using legacy binwalk-only layout heuristic (--legacy-layout)"
+
+	# Set Internal Field Separator (IFS) via two lines to newline only (bashism would be $'\n')
+	IFS='
+'
+
+	# Loop through binwalk log file
+	for LINE in IFS='
+'$(sort -n ${BINLOG} | grep -v -e '^DECIMAL' -e '^---')
+	 do
+		# Get decimal file offset and the first word of the description
+		OFFSET=$(echo ${LINE} | awk '{print $1}')
+		DESCRIPTION=$(echo ${LINE} | awk '{print tolower($3)}')
+
+		# Offset 0 is firmware header
+		if [ "${OFFSET}" = "0" ]; then
+			HEADER_OFFSET=${OFFSET}
+			HEADER_TYPE=${DESCRIPTION}
+			HEADER_SIZE=$(echo ${LINE} | sed -e 's/.*header size: //' | cut -d' ' -f1)
+			HEADER_IMAGE_SIZE=$(echo ${LINE} | sed -e 's/.*image size: //' | cut -d' ' -f1)
+
+		# Check to see if this line is a file system entry
+		elif [ "$(echo ${LINE} | grep -i filesystem)" != "" ]
+		 then
+			FS_OFFSET=${OFFSET}
+			FS_TYPE=${DESCRIPTION}
+
+			# Need to know endianess for re-assembly
+			if [ "$(echo ${LINE} | grep -i 'big endian')" != "" ]; then
+				ENDIANESS="-be"
+			else
+				ENDIANESS="-le"
+			fi
+
+			# Check for compression type of the file system. Default to LZMA
+			if [ "$(echo ${LINE} | grep -i 'gzip')" != "" ];  then
+				FS_COMPRESSION="gzip"
+			elif [ "$(echo ${LINE} | grep -i 'xz')" != "" ];  then
+				FS_COMPRESSION="xz"
+			else
+				FS_COMPRESSION="lzma"
+			fi
+
+			# Check for a block size (used only by squashfs)
+			if [ "$(echo ${LINE} | grep -i 'blocksize')" != "" ]; then
+				set -f
+				IFS=,
+				for fsparam in ${LINE}
+				do
+					if [[ $fsparam = *blocksize* ]]; then
+					  fsparam="${fsparam##*blocksize: }"
+					  FS_BLOCKSIZE="${fsparam%* bytes}"
+					  break
+					fi
+				done
+			fi
+			set +f; unset IFS
+		fi
+	done
+
+	FOOTER_SIZE=0
+	FOOTER_OFFSET=0
+
+	FOOTER_DUMP=$(mktemp "${TMPDIR:-/tmp}/fmk-footer.XXXXXX") || exit 1
+	hexdump -C "$IMG" | tail -11 | sed -n '/^*/,$p' > "${FOOTER_DUMP}"
+	FOOTER_FIRST=$((16#$(head -2 "${FOOTER_DUMP}" | tail -1 | awk '{print $1}')))
+	FOOTER_LAST=$((16#$(tail -1 "${FOOTER_DUMP}")))
+	FOOTER_SIZE=$(($FOOTER_LAST - $FOOTER_FIRST))
+	rm -f "${FOOTER_DUMP}"
+
+	if [ "${FOOTER_SIZE}" != "0" ]; then
+		FOOTER_OFFSET=$((${FW_SIZE}-${FOOTER_SIZE}))
+	else
+		FOOTER_OFFSET=${FW_SIZE}
+	fi
 fi
 
-# Extract filesystem, which is everything from $FS_OFFSET to $FOOTER_OFFSET.
-if [ "${FS_OFFSET}" != "" ]; then
-	echo "Extracting ${FS_TYPE} file system at offset ${FS_OFFSET}"
-	dd if="${IMG}" skip=1 bs=${FS_OFFSET} 2>/dev/null | dd count=$(($FOOTER_OFFSET - $FS_OFFSET)) of="${FSIMG}" iflag=count_bytes 2>/dev/null
-else
+if [ "${FS_OFFSET}" = "" ]; then
 	echo "ERROR: No supported file system found! Aborting..."
 	rm -rf "${DIR}"
 	exit 1
 fi
 
-# Try to determine if there is a footer at the end of the firmware image.
-# Grab the last 10 lines of a hexdump of the firmware image, excluding the
-# last line in the hexdump. Reverse the line order and replace any lines
-# that start with '*' with the word 'FILLER'.
-# for LINE in $(hexdump -C ${IMG} | tail -11 | head -10 | sed -n '1!G;h;$p' | sed -e 's/^*/FILLER/')
-#  do
-# 	if [ "${LINE}" = "FILLER" ]; then
-# 		break
-# 	else
-# 		FOOTER_SIZE=$((${FOOTER_SIZE}+16))
-# 	fi
-# done
-# 
-# # If a footer was found, dump it out
-# if [ "${FOOTER_SIZE}" != "0" ]; then
-# 	FOOTER_OFFSET=$((${FW_SIZE}-${FOOTER_SIZE}))
-# 	echo "Extracting ${FOOTER_SIZE} byte footer from offset ${FOOTER_OFFSET}"
-# 	dd if="${IMG}" bs=1 skip=${FOOTER_OFFSET} count=${FOOTER_SIZE} of="${FOOTER_IMAGE}" 2>/dev/null
-# else
-# 	FOOTER_OFFSET=${FW_SIZE}
-# fi
+HEADER_IMAGE_SIZE=$((${FS_OFFSET}-${HEADER_IMAGE_OFFSET}))
+if [ "${HEADER_IMAGE_SIZE}" -le 0 ] || [ "${FOOTER_OFFSET}" -lt "${FS_OFFSET}" ] || [ "${FOOTER_OFFSET}" -gt "${FW_SIZE}" ]; then
+	echo "ERROR: Inconsistent partition offsets (header=${HEADER_IMAGE_OFFSET}, filesystem=${FS_OFFSET}, footer=${FOOTER_OFFSET}, size=${FW_SIZE})"
+	rm -rf "${DIR}"
+	exit 1
+fi
+
+ROOTFS_EXTRACT_SIZE=$((${FOOTER_OFFSET}-${FS_OFFSET}))
+
+# Extract the header + image up to the file system
+echo "Extracting ${HEADER_IMAGE_SIZE} bytes of ${HEADER_TYPE} header image at offset ${HEADER_IMAGE_OFFSET}"
+dd if="${IMG}" of="${HEADER_IMAGE}" bs=4096 iflag=skip_bytes,count_bytes skip="${HEADER_IMAGE_OFFSET}" count="${HEADER_IMAGE_SIZE}" 2>/dev/null
+
+echo "Extracting ${FS_TYPE} file system at offset ${FS_OFFSET} (${ROOTFS_EXTRACT_SIZE} bytes)"
+dd if="${IMG}" of="${FSIMG}" bs=4096 iflag=skip_bytes,count_bytes skip="${FS_OFFSET}" count="${ROOTFS_EXTRACT_SIZE}" 2>/dev/null
+
+if [ "${FOOTER_SIZE}" -gt 0 ]; then
+	echo "Extracting ${FOOTER_SIZE} byte footer at offset ${FOOTER_OFFSET}"
+	dd if="${IMG}" of="${FOOTER_IMAGE}" bs=4096 iflag=skip_bytes,count_bytes skip="${FOOTER_OFFSET}" count="${FOOTER_SIZE}" 2>/dev/null
+fi
 
 # Log the parsed values to the CONFLOG for use when re-building the firmware
 echo "FW_SIZE='${FW_SIZE}'" > ${CONFLOG}
@@ -197,6 +288,8 @@ echo "FS_OFFSET='${FS_OFFSET}'" >> ${CONFLOG}
 echo "FS_COMPRESSION='${FS_COMPRESSION}'" >> ${CONFLOG}
 echo "FS_BLOCKSIZE='${FS_BLOCKSIZE}'" >> ${CONFLOG}
 echo "ENDIANESS='${ENDIANESS}'" >> ${CONFLOG}
+echo "LAYOUT_JSON='${LOGS}/layout.json'" >> ${CONFLOG}
+echo "LAYOUT_CANDIDATE='${LAYOUT_CANDIDATE}'" >> ${CONFLOG}
 
 # Extract the file system and save the MKFS variable to the CONFLOG
 case ${FS_TYPE} in

@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid65643",
+  "B": "/home/dev/feedback/uid65643",
+  "sha": "55ec57029134c885d970d1891a08174d9c2e5225",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "rampageX",
+    "repo": "firmware-mod-kit",
+    "sha": "55ec57029134c885d970d1891a08174d9c2e5225"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "firmware-mod-kit",
+    "cloneUrl": "https://github.com/RobertaWilde/firmware-mod-kit.git"
+  },
+  "at": "2026-12-03T00:06:44.947Z"
+}
